@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Stats Canada Visualizer</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <h1>Stats Canada Vector Visualizer</h1>
+  <div id="controls" class="controls">
+    <input type="text" id="vectorIdInput" class="input" placeholder="Enter Vector ID (e.g., 32164132)">
+    <button id="addVectorBtn" class="btn btn-primary">Add Vector</button>
+  </div>
+  <div class="chip-toolbar">
+    <div id="vectorButtons" class="chip-list"></div>
+    <button id="clearAllBtn" class="btn btn-secondary btn-sm" title="Remove all vectors">Clear All</button>
+  </div>
+  <div id="contentWrap" class="content-wrap">
+    <div id="chartWrap" class="chart-wrap">
+      <iframe id="visFrame" class="vis-frame" src="sandbox.html"></iframe>
+    </div>
+  </div>
+  <div id="footerControls" class="footer-controls">
+    <label class="toggle">
+      <input type="checkbox" id="togglePoints" checked>
+      <span>Show data point rings</span>
+    </label>
+    <div class="size-control">
+      <label for="pointSizeRange">Point size</label>
+      <input type="range" id="pointSizeRange" min="12" max="120" step="2" value="60">
+      <span id="pointSizeValue" class="size-value">60</span>
+    </div>
+  </div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

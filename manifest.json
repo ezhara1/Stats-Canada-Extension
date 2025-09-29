@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Stats Canada Vector Visualizer",
+  "version": "1.0",
+  "description": "Visualize Stats Canada data using vector IDs.",
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://www150.statcan.gc.ca/"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open side panel"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
+  "sandbox": {
+    "pages": ["sandbox.html"]
+  }
+}
