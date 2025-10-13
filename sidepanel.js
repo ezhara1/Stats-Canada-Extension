@@ -6,19 +6,220 @@ const splitter = document.getElementById('splitter');
 const rightPanel = document.getElementById('rightPanel');
 const contentWrap = document.getElementById('contentWrap');
 const chartWrap = document.getElementById('chartWrap');
+const cubeTitleEl = document.getElementById('cubeTitle');
 
 // Footer controls for markers
 const togglePointsEl = document.getElementById('togglePoints');
 const pointSizeRangeEl = document.getElementById('pointSizeRange');
 const pointSizeValueEl = document.getElementById('pointSizeValue');
+const latestNInput = document.getElementById('latestNInput');
+const applyLatestNBtn = document.getElementById('applyLatestNBtn');
+// Saved views controls
+const viewNameInput = document.getElementById('viewNameInput');
+const saveViewBtn = document.getElementById('saveViewBtn');
+const savedViewsSelect = document.getElementById('savedViewsSelect');
+const loadViewBtn = document.getElementById('loadViewBtn');
+const deleteViewBtn = document.getElementById('deleteViewBtn');
 
 let allData = [];
 // Map of vectorId -> seriesTitle used for legend and right-side buttons
 const vectors = new Map();
+// Track product IDs for each vector and cache cube titles
+const vectorProductIds = new Map(); // vectorId -> productId
+const productTitles = new Map();    // productId -> cubeTitle
 
 // Marker state (defaults match UI initial state)
 let showPoints = true;
 let pointSize = 60;
+// Latest N periods (applies to future fetches)
+let latestN = 100;
+if (latestNInput && 'value' in latestNInput) {
+  const initialN = Number(latestNInput.value);
+  if (!Number.isNaN(initialN)) latestN = Math.min(500, Math.max(1, initialN));
+}
+
+// ---------------------
+// Saved Views: storage helpers
+// ---------------------
+function storageGet(key) {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage?.local.get([key], (res) => resolve(res?.[key] ?? {}));
+    } catch {
+      resolve({});
+    }
+  });
+}
+
+function storageSet(obj) {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage?.local.set(obj, () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function refreshSavedViewsList() {
+  const all = await storageGet('savedViews');
+  if (!savedViewsSelect) return;
+  savedViewsSelect.innerHTML = '';
+  const names = Object.keys(all).sort((a, b) => a.localeCompare(b));
+  for (const name of names) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    savedViewsSelect.appendChild(opt);
+  }
+}
+
+async function saveCurrentView() {
+  const name = (viewNameInput?.value || '').trim();
+  if (!name) { alert('Enter a view name.'); return; }
+  const vectorIds = Array.from(vectors.keys());
+  const payload = {
+    vectorIds,
+    vectorTitles: Object.fromEntries(vectors.entries()),
+    latestN,
+    showPoints,
+    pointSize,
+    savedAt: new Date().toISOString()
+  };
+  const all = await storageGet('savedViews');
+  all[name] = payload;
+  await storageSet({ savedViews: all });
+  await refreshSavedViewsList();
+  alert('View saved.');
+}
+
+async function loadSelectedView() {
+  if (!savedViewsSelect) return;
+  const name = savedViewsSelect.value;
+  if (!name) { alert('Select a saved view.'); return; }
+  const all = await storageGet('savedViews');
+  const v = all?.[name];
+  if (!v) { alert('Saved view not found.'); return; }
+
+  // Restore settings
+  latestN = Math.min(500, Math.max(1, Number(v.latestN) || 100));
+  if (latestNInput) latestNInput.value = String(latestN);
+  showPoints = !!v.showPoints;
+  if (togglePointsEl && 'checked' in togglePointsEl) togglePointsEl.checked = showPoints;
+  pointSize = Math.max(2, Number(v.pointSize) || 60);
+  if (pointSizeRangeEl) pointSizeRangeEl.value = String(pointSize);
+  if (pointSizeValueEl) pointSizeValueEl.textContent = String(pointSize);
+
+  // Clear current state
+  allData = [];
+  vectors.clear();
+  vectorProductIds.clear();
+  updateVectorButtonsUI();
+  renderChart(allData);
+  updateCubeTitleUI();
+
+  const ids = Array.isArray(v.vectorIds) ? v.vectorIds : [];
+  if (ids.length === 0) return;
+
+  // Fetch data+metadata for each vector and rebuild
+  const tasks = ids.map(async (id) => {
+    try {
+      const [dataResp, metaResp] = await Promise.all([fetchData(id), fetchMetadata(id)]);
+      if (dataResp?.status !== 'SUCCESS' || metaResp?.status !== 'SUCCESS') {
+        return { id, error: true };
+      }
+      const seriesTitle = (v.vectorTitles && v.vectorTitles[id]) || extractSeriesTitle(metaResp) || `Vector ${id}`;
+      const rows = (dataResp.object?.vectorDataPoint || []).map(dp => ({
+        date: dp.refPer,
+        value: Number(dp.value),
+        series: seriesTitle,
+        vectorId: id
+      }));
+      const productId = extractProductId(metaResp);
+      return { id, rows, seriesTitle, productId };
+    } catch (e) {
+      return { id, error: true };
+    }
+  });
+
+  const settled = await Promise.all(tasks);
+  const errors = [];
+  for (const res of settled) {
+    if (!res || res.error) { errors.push(`Vector ${res?.id ?? '?'} failed to load.`); continue; }
+    allData.push(...res.rows);
+    vectors.set(res.id, res.seriesTitle);
+    if (res.productId) {
+      vectorProductIds.set(res.id, res.productId);
+      if (!productTitles.has(res.productId)) {
+        try {
+          const cubeMeta = await fetchCubeMetadata(res.productId);
+          if (cubeMeta?.status === 'SUCCESS') {
+            const title = extractCubeTitle(cubeMeta);
+            if (title) productTitles.set(res.productId, title);
+          }
+        } catch {}
+      }
+    }
+  }
+  updateVectorButtonsUI();
+  renderChart(allData);
+  updateCubeTitleUI();
+  if (errors.length) alert(errors.join('\n'));
+}
+
+async function deleteSelectedView() {
+  if (!savedViewsSelect) return;
+  const name = savedViewsSelect.value;
+  if (!name) { alert('Select a saved view.'); return; }
+  const all = await storageGet('savedViews');
+  if (!all?.[name]) return;
+  delete all[name];
+  await storageSet({ savedViews: all });
+  await refreshSavedViewsList();
+}
+
+// Try to extract productId from series metadata response
+function extractProductId(meta) {
+  const obj = meta?.object;
+  if (!obj) return undefined;
+  // Handle variants and array case
+  const candidate = (
+    obj?.productId ??
+    obj?.productID ??
+    (Array.isArray(obj) ? obj[0]?.productId : undefined) ??
+    obj?.product?.id ??
+    obj?.cube?.productId ??
+    undefined
+  );
+  // Normalize to string to use as map key
+  if (candidate == null) return undefined;
+  return String(candidate);
+}
+
+// Extract cube title (English) from cube metadata response
+function extractCubeTitle(cubeMeta) {
+  const obj = cubeMeta?.object;
+  return (
+    obj?.cubeTitleEn ??
+    obj?.cubeTitle?.en ??
+    obj?.cubeTitle ??
+    undefined
+  );
+}
+
+// Update the title area above the chart using current vectors' product IDs
+function updateCubeTitleUI() {
+  if (!cubeTitleEl) return;
+  const activeIds = new Set(Array.from(vectors.keys()).map(id => vectorProductIds.get(id)).filter(Boolean));
+  if (activeIds.size === 0) {
+    cubeTitleEl.textContent = '';
+    cubeTitleEl.style.display = 'none';
+    return;
+  }
+  const titles = Array.from(activeIds).map(pid => productTitles.get(pid) || `Product ${pid}`);
+  cubeTitleEl.textContent = titles.join(' • ');
+  cubeTitleEl.style.display = '';
+}
 
 function updateVectorButtonsUI() {
   if (!vectorButtons) return;
@@ -102,12 +303,68 @@ pointSizeRangeEl?.addEventListener('input', () => {
   }
 });
 
+// Latest N wiring (applies to future vector fetches)
+latestNInput?.addEventListener('change', () => {
+  const el = latestNInput;
+  if (el && 'value' in el) {
+    let n = Number(el.value);
+    if (!Number.isFinite(n)) n = 100;
+    n = Math.min(500, Math.max(1, Math.floor(n)));
+    el.value = String(n);
+    latestN = n;
+  }
+});
+
+// Apply latestN to all loaded vectors by refetching
+applyLatestNBtn?.addEventListener('click', async () => {
+  const btn = applyLatestNBtn;
+  const ids = Array.from(vectors.keys());
+  if (ids.length === 0) return; // nothing to update
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Updating…'; }
+    const settled = await Promise.allSettled(ids.map(id => fetchData(id)));
+    const rebuilt = [];
+    const errors = [];
+    settled.forEach((res, i) => {
+      const id = ids[i];
+      if (res.status === 'fulfilled') {
+        const dataResponse = res.value;
+        if (dataResponse && dataResponse.status === 'SUCCESS') {
+          const seriesTitle = vectors.get(id) || `Vector ${id}`;
+          const rows = (dataResponse.object?.vectorDataPoint || []).map(dp => ({
+            date: dp.refPer,
+            value: Number(dp.value),
+            series: seriesTitle,
+            vectorId: id
+          }));
+          rebuilt.push(...rows);
+        } else {
+          errors.push(`Vector ${id}: ${dataResponse?.object?.[0] ?? 'Failed to fetch'}`);
+        }
+      } else {
+        errors.push(`Vector ${id}: ${String(res.reason)}`);
+      }
+    });
+    allData = rebuilt;
+    renderChart(allData);
+    if (errors.length) alert(errors.join('\n'));
+  } catch (e) {
+    console.error('Update latestN failed:', e);
+    alert('Failed to update data for all vectors. See console for details.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Update'; }
+  }
+});
+
 function removeVector(vectorId) {
   // Remove all datapoints for this vectorId and its entry
   allData = allData.filter(d => String(d.vectorId) !== String(vectorId));
   vectors.delete(vectorId);
+  // Clean up product mapping for this vector
+  vectorProductIds.delete(String(vectorId));
   updateVectorButtonsUI();
   renderChart(allData);
+  updateCubeTitleUI();
 }
 
 // Event delegation for remove buttons
@@ -124,8 +381,10 @@ vectorButtons?.addEventListener('click', (e) => {
 clearAllBtn?.addEventListener('click', () => {
   allData = [];
   vectors.clear();
+  vectorProductIds.clear();
   updateVectorButtonsUI();
   renderChart(allData);
+  updateCubeTitleUI();
 });
 
 async function fetchData(vectorId) {
@@ -136,7 +395,7 @@ async function fetchData(vectorId) {
     },
     body: JSON.stringify([{
       vectorId: vectorId,
-      latestN: 100
+      latestN: latestN
     }])
   });
   const json = await response.json();
@@ -152,6 +411,19 @@ async function fetchMetadata(vectorId) {
     body: JSON.stringify([{
       vectorId: vectorId
     }])
+  });
+  const json = await response.json();
+  return json[0];
+}
+
+// Fetch product/cube metadata to get cube title
+async function fetchCubeMetadata(productId) {
+  const response = await fetch('https://www150.statcan.gc.ca/t1/wds/rest/getCubeMetadata', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify([{ productId }])
   });
   const json = await response.json();
   return json[0];
@@ -233,7 +505,8 @@ function renderChart(data) {
     'selection': {
       'grid': {
         'type': 'interval',
-        'bind': 'scales'
+        'bind': 'scales',
+        'mark': { 'fill': 'transparent', 'stroke': 'transparent', 'fillOpacity': 0, 'strokeOpacity': 0 }
       }
     },
     'width': 'container',
@@ -261,6 +534,22 @@ addVectorBtn.addEventListener('click', async () => {
       // Determine a label to separate series and show in legend
       const rawTitle = extractSeriesTitle(metadataResponse);
       const seriesTitle = rawTitle || `Vector ${vectorId}`;
+      // Extract and cache product/cube info
+      const productId = extractProductId(metadataResponse);
+      if (productId) {
+        vectorProductIds.set(vectorId, productId);
+        if (!productTitles.has(productId)) {
+          try {
+            const cubeMeta = await fetchCubeMetadata(productId);
+            if (cubeMeta?.status === 'SUCCESS') {
+              const title = extractCubeTitle(cubeMeta);
+              if (title) productTitles.set(productId, title);
+            }
+          } catch (e) {
+            console.warn('Cube metadata fetch failed for product', productId, e);
+          }
+        }
+      }
       // Avoid duplicate vectors (same id) from being added again
       const isFirstForId = !vectors.has(vectorId);
 
@@ -283,6 +572,7 @@ addVectorBtn.addEventListener('click', async () => {
       }
       updateVectorButtonsUI();
       renderChart(allData);
+      updateCubeTitleUI();
       vectorIdInput.value = '';
     } else {
       let errorMessage = '';
@@ -295,3 +585,13 @@ addVectorBtn.addEventListener('click', async () => {
     alert('An error occurred while fetching data. See the console for details.');
   }
 });
+
+// ---------------------
+// Saved views wiring
+// ---------------------
+saveViewBtn?.addEventListener('click', () => { saveCurrentView(); });
+loadViewBtn?.addEventListener('click', () => { loadSelectedView(); });
+deleteViewBtn?.addEventListener('click', () => { deleteSelectedView(); });
+
+// Populate dropdown on load
+refreshSavedViewsList();
